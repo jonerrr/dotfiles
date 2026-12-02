@@ -1,0 +1,448 @@
+#!/usr/bin/python3
+
+"""Apply GNOME monitor layouts dynamically from ~/.config/monitors.xml via gdctl."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+
+from gi.repository import Gio, GLib  # type: ignore[import-untyped]
+
+DBUS_NAME = "org.gnome.Mutter.DisplayConfig"
+DBUS_PATH = "/org/gnome/Mutter/DisplayConfig"
+STATE_VARIANT_TYPE = GLib.VariantType.new(
+    "(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})"
+)
+
+TRANSFORM_MAP = {
+    ("normal", False): None,
+    ("left", False): "90",
+    ("upside_down", False): "180",
+    ("right", False): "270",
+    ("normal", True): "flipped",
+    ("left", True): "flipped-90",
+    ("upside_down", True): "flipped-180",
+    ("right", True): "flipped-270",
+}
+ROTATED_ROTATIONS = {"left", "right"}
+
+MonitorSpec = tuple[str, str, str, str]
+
+
+@dataclass(frozen=True)
+class ConnectedMode:
+    mode_id: str
+    width: int
+    height: int
+    refresh_rate: float
+    is_vrr: bool
+
+
+@dataclass(frozen=True)
+class ConnectedMonitor:
+    spec: MonitorSpec
+    modes: tuple[ConnectedMode, ...]
+    supported_color_modes: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class XmlMonitorConfig:
+    spec: MonitorSpec
+    width: int
+    height: int
+    rate_str: str
+    rate: float
+    is_vrr: bool
+    colormode: str
+    rgbrange: str
+
+
+@dataclass(frozen=True)
+class XmlLogicalMonitor:
+    x: int
+    y: int
+    scale: float
+    is_primary: bool
+    rotation: str
+    flipped: bool
+    monitors: tuple[XmlMonitorConfig, ...]
+
+
+@dataclass(frozen=True)
+class XmlConfiguration:
+    layout_mode: str
+    logical_monitors: tuple[XmlLogicalMonitor, ...]
+    disabled_specs: frozenset[MonitorSpec]
+
+    @property
+    def active_specs(self) -> set[MonitorSpec]:
+        return {mon.spec for lm in self.logical_monitors for mon in lm.monitors}
+
+    @property
+    def active_connectors(self) -> set[str]:
+        return {spec[0] for spec in self.active_specs}
+
+
+def ensure_host_environment() -> None:
+    """Refuse to run inside a Distrobox container."""
+    if os.environ.get("DISTROBOX_ENTER_PATH") or os.environ.get("DISTROBOX_CONTAINER_NAME"):
+        raise RuntimeError("monitor-layout must not be run inside a Distrobox container.")
+
+
+def get_connected_monitors() -> dict[MonitorSpec, ConnectedMonitor]:
+    """Query currently connected monitors and modes from Mutter over D-Bus."""
+    proxy = Gio.DBusProxy.new_for_bus_sync(
+        bus_type=Gio.BusType.SESSION,
+        flags=Gio.DBusProxyFlags.NONE,
+        info=None,
+        name=DBUS_NAME,
+        object_path=DBUS_PATH,
+        interface_name=DBUS_NAME,
+        cancellable=None,
+    )
+    variant = proxy.call_sync(
+        method_name="GetCurrentState",
+        parameters=None,
+        flags=Gio.DBusCallFlags.NO_AUTO_START,
+        timeout_msec=-1,
+        cancellable=None,
+    )
+    if not variant.get_type().equal(STATE_VARIANT_TYPE):
+        raise RuntimeError(f"Unexpected DisplayConfig state signature: {variant.get_type_string()}")
+
+    _, monitors_raw, _, _ = variant.unpack()
+
+    connected: dict[MonitorSpec, ConnectedMonitor] = {}
+    for spec_raw, modes_raw, props in monitors_raw:
+        spec: MonitorSpec = (
+            str(spec_raw[0]),
+            str(spec_raw[1]),
+            str(spec_raw[2]),
+            str(spec_raw[3]),
+        )
+        modes = tuple(
+            ConnectedMode(
+                mode_id=str(m[0]),
+                width=int(m[1]),
+                height=int(m[2]),
+                refresh_rate=float(m[3]),
+                is_vrr=(m[6].get("refresh-rate-mode") == "variable"),
+            )
+            for m in modes_raw
+        )
+        supported_color_modes = tuple(int(c) for c in props.get("supported-color-modes", ()))
+        connected[spec] = ConnectedMonitor(
+            spec=spec,
+            modes=modes,
+            supported_color_modes=supported_color_modes,
+        )
+    return connected
+
+
+def parse_spec(el: ET.Element) -> MonitorSpec:
+    """Parse a <monitorspec> XML element."""
+    return (
+        (el.findtext("connector") or "").strip(),
+        (el.findtext("vendor") or "").strip(),
+        (el.findtext("product") or "").strip(),
+        (el.findtext("serial") or "").strip(),
+    )
+
+
+def parse_monitors_xml(xml_path: Path) -> list[XmlConfiguration]:
+    """Parse ~/.config/monitors.xml into configuration entries."""
+    if not xml_path.exists():
+        raise RuntimeError(
+            f"{xml_path} does not exist. Save a layout in GNOME Settings -> Displays first."
+        )
+
+    root = ET.parse(xml_path).getroot()
+    configs: list[XmlConfiguration] = []
+
+    for cfg_el in root.findall("configuration"):
+        layout_mode = (cfg_el.findtext("layoutmode") or "logical").strip()
+        logical_monitors: list[XmlLogicalMonitor] = []
+
+        for lm_el in cfg_el.findall("logicalmonitor"):
+            x = int((lm_el.findtext("x") or "0").strip())
+            y = int((lm_el.findtext("y") or "0").strip())
+            scale = float((lm_el.findtext("scale") or "1").strip())
+            is_primary = (lm_el.findtext("primary") or "").strip().lower() == "yes"
+
+            transform_el = lm_el.find("transform")
+            if transform_el is not None:
+                rotation = (transform_el.findtext("rotation") or "normal").strip()
+                flipped = (transform_el.findtext("flipped") or "no").strip().lower() == "yes"
+            else:
+                rotation = "normal"
+                flipped = False
+
+            mons: list[XmlMonitorConfig] = []
+            for mon_el in lm_el.findall("monitor"):
+                spec_el = mon_el.find("monitorspec")
+                mode_el = mon_el.find("mode")
+                if spec_el is None or mode_el is None:
+                    continue
+
+                rate_str = (mode_el.findtext("rate") or "").strip()
+                ratemode = (mode_el.findtext("ratemode") or "fixed").strip()
+                mons.append(
+                    XmlMonitorConfig(
+                        spec=parse_spec(spec_el),
+                        width=int((mode_el.findtext("width") or "0").strip()),
+                        height=int((mode_el.findtext("height") or "0").strip()),
+                        rate_str=rate_str,
+                        rate=float(rate_str),
+                        is_vrr=(ratemode == "variable"),
+                        colormode=(mon_el.findtext("colormode") or "default").strip(),
+                        rgbrange=(mon_el.findtext("rgbrange") or "auto").strip(),
+                    )
+                )
+
+            if mons:
+                logical_monitors.append(
+                    XmlLogicalMonitor(
+                        x=x,
+                        y=y,
+                        scale=scale,
+                        is_primary=is_primary,
+                        rotation=rotation,
+                        flipped=flipped,
+                        monitors=tuple(mons),
+                    )
+                )
+
+        disabled_specs = frozenset(
+            parse_spec(spec_el)
+            for spec_el in cfg_el.findall("disabled/monitorspec")
+        )
+        if logical_monitors:
+            configs.append(
+                XmlConfiguration(
+                    layout_mode=layout_mode,
+                    logical_monitors=tuple(logical_monitors),
+                    disabled_specs=disabled_specs,
+                )
+            )
+
+    return configs
+
+
+def select_configuration(
+    configs: list[XmlConfiguration],
+    connected_specs: set[MonitorSpec],
+    virtual_monitor: str,
+) -> XmlConfiguration:
+    """Pick the saved physical configuration matching connected monitors."""
+    physical_configs = [
+        cfg for cfg in configs if virtual_monitor not in cfg.active_connectors
+    ]
+
+    exact_matches = [
+        cfg
+        for cfg in physical_configs
+        if (cfg.active_specs | cfg.disabled_specs) == connected_specs and cfg.active_specs
+    ]
+    if exact_matches:
+        return exact_matches[-1]
+
+    physical_connected = {spec for spec in connected_specs if spec[0] != virtual_monitor}
+    active_matches = [
+        cfg
+        for cfg in physical_configs
+        if cfg.active_specs == physical_connected and cfg.active_specs
+    ]
+    if active_matches:
+        return active_matches[-1]
+
+    raise RuntimeError(
+        "No matching physical monitor configuration found in monitors.xml. "
+        "Open GNOME Settings -> Displays, arrange your monitors, and click Apply."
+    )
+
+
+def resolve_mode_id(mon_cfg: XmlMonitorConfig, connected: ConnectedMonitor) -> str:
+    """Match a saved XML mode against live Mutter mode IDs."""
+    for mode in connected.modes:
+        if (
+            mode.width == mon_cfg.width
+            and mode.height == mon_cfg.height
+            and abs(mode.refresh_rate - mon_cfg.rate) < 0.01
+            and mode.is_vrr == mon_cfg.is_vrr
+        ):
+            return mode.mode_id
+
+    suffix = "+vrr" if mon_cfg.is_vrr else ""
+    return f"{mon_cfg.width}x{mon_cfg.height}@{mon_cfg.rate_str}{suffix}"
+
+
+def logical_width(lm: XmlLogicalMonitor, layout_mode: str) -> int:
+    """Return the horizontal span of a logical monitor in layout coordinates."""
+    first = lm.monitors[0]
+    width = first.height if lm.rotation in ROTATED_ROTATIONS else first.width
+    return round(width / lm.scale) if layout_mode == "logical" else width
+
+
+def append_logical_monitor_args(
+    args: list[str],
+    lm: XmlLogicalMonitor,
+    connected_map: dict[MonitorSpec, ConnectedMonitor],
+    *,
+    include_primary: bool,
+) -> None:
+    """Append gdctl flags for one saved logical monitor."""
+    args.append("--logical-monitor")
+    if include_primary and lm.is_primary:
+        args.append("--primary")
+    args.extend(["--scale", f"{lm.scale:g}"])
+    args.extend(["--x", str(lm.x), "--y", str(lm.y)])
+
+    if (lm.rotation, lm.flipped) not in TRANSFORM_MAP:
+        raise RuntimeError(f"Unsupported transform: rotation={lm.rotation}, flipped={lm.flipped}")
+    transform_name = TRANSFORM_MAP[(lm.rotation, lm.flipped)]
+    if transform_name is not None:
+        args.extend(["--transform", transform_name])
+
+    for mon_cfg in lm.monitors:
+        connected = connected_map[mon_cfg.spec]
+        mode_id = resolve_mode_id(mon_cfg, connected)
+        args.extend(["--monitor", mon_cfg.spec[0], "--mode", mode_id])
+
+        if 1 in connected.supported_color_modes or mon_cfg.colormode != "default":
+            args.extend(["--color-mode", mon_cfg.colormode])
+
+        if mon_cfg.rgbrange != "auto":
+            args.extend(["--rgb-range", mon_cfg.rgbrange])
+
+
+def build_physical_args(
+    cfg: XmlConfiguration,
+    connected_map: dict[MonitorSpec, ConnectedMonitor],
+    *,
+    include_primary: bool,
+) -> tuple[list[str], int]:
+    """Build gdctl arguments for physical monitors and return rightmost X edge."""
+    ordered = sorted(
+        cfg.logical_monitors,
+        key=lambda lm: (0 if lm.is_primary else 1, lm.x, lm.y, lm.monitors[0].spec[0]),
+    )
+    args: list[str] = []
+    if cfg.layout_mode == "physical":
+        args.extend(["--layout-mode", "physical"])
+
+    for lm in ordered:
+        append_logical_monitor_args(
+            args,
+            lm,
+            connected_map,
+            include_primary=include_primary,
+        )
+
+    right_edge = max(lm.x + logical_width(lm, cfg.layout_mode) for lm in ordered)
+    return args, right_edge
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Apply GNOME monitor layouts dynamically from ~/.config/monitors.xml."
+    )
+    parser.add_argument(
+        "mode",
+        choices=("normal", "virtual-primary", "virtual-only"),
+        help="Layout mode to apply.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the gdctl command and verify it with --verify without applying.",
+    )
+    parser.add_argument(
+        "--monitors-xml",
+        type=Path,
+        default=Path("~/.config/monitors.xml").expanduser(),
+        help="Path to GNOME monitors.xml (default: ~/.config/monitors.xml).",
+    )
+    parser.add_argument(
+        "--virtual-monitor",
+        default="DP-2",
+        help="Virtual/dummy connector name (default: DP-2).",
+    )
+    parser.add_argument(
+        "--virtual-mode",
+        default="3840x2160@60.000",
+        help="Mode for the virtual monitor (default: 3840x2160@60.000).",
+    )
+    parser.add_argument(
+        "--virtual-scale",
+        default="2",
+        help="Scale for the virtual monitor (default: 2).",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    ensure_host_environment()
+    args = parse_args()
+
+    if args.mode == "virtual-only":
+        gdctl_args = [
+            "--logical-monitor",
+            "--primary",
+            "--scale",
+            args.virtual_scale,
+            "--monitor",
+            args.virtual_monitor,
+            "--mode",
+            args.virtual_mode,
+        ]
+    else:
+        connected_map = get_connected_monitors()
+        configs = parse_monitors_xml(args.monitors_xml)
+        cfg = select_configuration(configs, set(connected_map), args.virtual_monitor)
+
+        gdctl_args, virtual_x = build_physical_args(
+            cfg,
+            connected_map,
+            include_primary=(args.mode == "normal"),
+        )
+        if args.mode == "virtual-primary":
+            gdctl_args.extend(
+                [
+                    "--logical-monitor",
+                    "--primary",
+                    "--scale",
+                    args.virtual_scale,
+                    "--x",
+                    str(virtual_x),
+                    "--y",
+                    "0",
+                    "--monitor",
+                    args.virtual_monitor,
+                    "--mode",
+                    args.virtual_mode,
+                ]
+            )
+
+    if args.dry_run:
+        print(shlex.join(["gdctl", "set", *gdctl_args]))
+        subprocess.run(["gdctl", "set", "--verify", *gdctl_args], check=True)
+    else:
+        subprocess.run(["gdctl", "set", *gdctl_args], check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(exc.returncode)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error: {exc}", file=sys.stderr)
+        raise SystemExit(1)

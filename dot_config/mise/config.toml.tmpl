@@ -20,7 +20,7 @@
 # langs and runtimes
 "core:node" = "latest"
 "core:go" = "latest"
-"core:rust" = { version = "latest", profile = "default", components = ["rust-analyzer", "rust-src"] }
+"core:rust" = { version = "latest", profile = "default", components = ["rust-analyzer", "rust-src"], targets = ["wasm32-unknown-unknown"] }
 # TODO: figure out why aqua latest tag is broken for some packages
 "github:astral-sh/uv" = "latest"
 "aqua:astral-sh/ruff" = "latest"
@@ -28,7 +28,7 @@
 "aqua:pnpm" = "latest"
 "aqua:yarn" = "latest"
 # security / container tools
-"ubi:slsa-framework/slsa-verifier" = "latest"
+"aqua:slsa-framework/slsa-verifier" = "latest"
 "github:sigstore/cosign" = "latest"
 "aqua:FiloSottile/age" = "latest"
 "aqua:getsops/sops" = "latest"
@@ -124,33 +124,14 @@ run = "dconf load / < /etc/dconf/db/local.d/05-default-keybinds"
 [tasks."display:vm"]
 depends = ["assert:not-distrobox"]
 description = "Switch monitors to VM display"
-# /dev/i2c-7 is first monitor (DP = host, HDMI = guest)
+# /dev/i2c-7 is primary AW2725QF (DP-1 = 0x0f host, HDMI-1 = 0x11 guest)
 run = "ddcutil --bus 6 setvcp 60 0x01 & ddcutil --bus 7 setvcp 60 0x11 & wait"
 
 [tasks."display:host"]
 depends = ["assert:not-distrobox"]
 description = "Switch monitors to host display"
-# /dev/i2c-6 is secondary monitor (HDMI = host, DP = guest)
-run = "ddcutil --bus 6 setvcp 60 0x11 & ddcutil --bus 7 setvcp 60 0x01 & wait"
-
-[tasks."monitor:init"]
-depends = ["assert:not-distrobox"]
-description = "Initialize monitor settings for normal use"
-# TODO: update to 120hz when nvidia issue is resolved
-run = "gdctl set --logical-monitor --primary --monitor DP-1 --mode 1920x1080@119.982 --logical-monitor --monitor HDMI-1 --mode 1920x1080@119.982 --x 1920"
-
-# TODO: probably replace this with secondary primary
-[tasks."monitor:virtual-primary"]
-depends = ["assert:not-distrobox"]
-description = "Set virtual monitor as primary"
-# TODO: update to 120hz when nvidia issue is resolved
-run = "gdctl set --logical-monitor --monitor DP-1 --mode 1920x1080@119.982 --x 0 --y 0 --logical-monitor --monitor HDMI-1 --mode 1920x1080@119.982 --x 1920 --y 0 --logical-monitor --primary --monitor DP-2 --mode 3840x2160@60.000 --x 3840 --y 0"
-
-[tasks."monitor:cp"]
-raw = true  # For sudo
-depends = ["assert:not-distrobox"]
-description = "Copy monitor config for GDM"
-run = "sudo cp ~/.config/monitors.xml /etc/xdg/monitors.xml"
+# /dev/i2c-6 is secondary S2419HGF (HDMI-1 = 0x11 host, DP = 0x01 guest)
+run = "ddcutil --bus 6 setvcp 60 0x11 & ddcutil --bus 7 setvcp 60 0x0f & wait"
 
 [tasks."container:ollama"]
 description = "Start ollama container"
@@ -232,7 +213,7 @@ raw = true
 quiet = true
 
 [tasks."mcp:kubernetes"]
-run = "printf 'read_only = true\\n' | exec kubernetes-mcp-server --config -"
+run = 'exec kubernetes-mcp-server --config "{{ .chezmoi.homeDir }}/.config/mise/kubernetes-mcp.toml"'
 raw = true
 quiet = true
 
@@ -277,6 +258,7 @@ allow_read = [
   ".",
   "~/.omp",
   "~/.agents",
+  "~/.kube/mcp",
   "~/.config/mise",
   "~/.local/share/mise",
   "~/.config/git",
@@ -311,7 +293,6 @@ allow_write = [
   "/var/tmp"
 ]
 allow_env = [
-  "KUBECONFIG",
   "SHELL",
   "EDITOR",
   "VISUAL",

@@ -40,6 +40,10 @@ $env.VK_ICD_FILENAMES = '/run/host/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json
 #     $env.PATH = ($env.PNPM_HOME + ":" + $env.PATH)
 # }
 
+def --wrapped omp [...args: string] {
+  ^mise run omp -- ...$args
+}
+
 # alias podman = distrobox-host-exec podman
 alias pd = podman compose
 alias csp = cargo sqlx prepare
@@ -51,23 +55,3 @@ alias frc = flux reconcile kustomization cluster-apps --with-source
 alias dht = distrobox-host-exec fish
 
 use ($nu.default-config-dir | path join mise.nu)
-
-def --wrapped omp [...args: string] {
-  ^fnox -P omp exec --only KUBECONFIG -- mise run omp -- ...$args
-}
-
-def --wrapped kubectl [...args: string] {
-  ^fnox exec --only KUBECONFIG -- kubectl ...$args
-}
-
-def --wrapped k9s [...args: string] {
-  ^fnox exec --only KUBECONFIG -- k9s ...$args
-}
-
-def --wrapped flux [...args: string] {
-  ^fnox exec --only KUBECONFIG -- flux ...$args
-}
-
-def --wrapped helm [...args: string] {
-  ^fnox exec --only KUBECONFIG -- helm ...$args
-}
